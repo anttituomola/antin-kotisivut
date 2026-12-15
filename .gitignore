@@ -30,6 +30,9 @@ mail-list/data/
 # jetbrains setting folder
 .idea/
 
+# Claude Code local preview config
+.claude/launch.json
+
 # author-only blog idea bank (copy from docs/blog-ideapankki.example.md)
 docs/blog-ideapankki.local.md
 

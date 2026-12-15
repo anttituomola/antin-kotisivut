@@ -17,6 +17,7 @@
 require("dotenv").config();
 
 const crypto = require("node:crypto");
+const dns = require("node:dns").promises;
 const fs = require("node:fs");
 const path = require("node:path");
 const express = require("express");
@@ -48,6 +49,24 @@ const POLL_INTERVAL_MINUTES = Number(process.env.POLL_INTERVAL_MINUTES || 5);
 const DRY_RUN = process.env.DRY_RUN === "true";
 const DB_PATH =
   process.env.DB_PATH || path.join(__dirname, "data", "mail.db");
+
+const MAIL_API_PROXY_SECRET = (process.env.MAIL_API_PROXY_SECRET || "").trim();
+const TURNSTILE_SECRET_KEY = (process.env.TURNSTILE_SECRET_KEY || "").trim();
+const SUBSCRIBE_MIN_FORM_SECONDS = Number(
+  process.env.SUBSCRIBE_MIN_FORM_SECONDS || 3
+);
+const SUBSCRIBE_RATE_IP_MAX = Number(process.env.SUBSCRIBE_RATE_IP_MAX || 5);
+const SUBSCRIBE_RATE_IP_WINDOW_MS = Number(
+  process.env.SUBSCRIBE_RATE_IP_WINDOW_MS || 10 * 60 * 1000
+);
+const SUBSCRIBE_RATE_EMAIL_MAX = Number(process.env.SUBSCRIBE_RATE_EMAIL_MAX || 2);
+const SUBSCRIBE_RATE_EMAIL_WINDOW_MS = Number(
+  process.env.SUBSCRIBE_RATE_EMAIL_WINDOW_MS || 60 * 60 * 1000
+);
+const CONFIRM_GLOBAL_MAX_PER_HOUR = Number(
+  process.env.CONFIRM_GLOBAL_MAX_PER_HOUR || 40
+);
+const MX_CHECK_ENABLED = process.env.MX_CHECK_ENABLED !== "false";
 
 const AWS_REGION = process.env.AWS_REGION;
 const hasAwsCreds = Boolean(
@@ -94,6 +113,11 @@ db.exec(`
   );
 `);
 
+const subCols = db.prepare("PRAGMA table_info(subscribers)").all();
+if (!subCols.some((c) => c.name === "last_confirm_sent_at")) {
+  db.exec("ALTER TABLE subscribers ADD COLUMN last_confirm_sent_at TEXT");
+}
+
 const q = {
   subscriberByEmail: db.prepare("SELECT * FROM subscribers WHERE email = ?"),
   subscriberByConfirmToken: db.prepare(
@@ -108,8 +132,12 @@ const q = {
   ),
   updatePending: db.prepare(
     `UPDATE subscribers
-     SET status = 'pending', language = ?, confirm_token = ?, unsub_token = ?, source = ?
+     SET status = 'pending', language = ?, confirm_token = ?, unsub_token = ?, source = ?,
+         last_confirm_sent_at = NULL
      WHERE id = ?`
+  ),
+  markConfirmSent: db.prepare(
+    `UPDATE subscribers SET last_confirm_sent_at = datetime('now') WHERE id = ?`
   ),
   confirmSubscriber: db.prepare(
     `UPDATE subscribers SET status = 'confirmed', confirmed_at = datetime('now')
@@ -304,56 +332,173 @@ function postEmail(sub, post) {
 const app = express();
 app.use(express.json());
 app.disable("x-powered-by");
-// Behind nginx: trust X-Forwarded-For only from loopback so rate limiting
-// sees real client IPs without allowing direct spoofing.
+// Behind nginx: trust X-Forwarded-For only from loopback (direct hits).
 app.set("trust proxy", "loopback");
 
-// Simple in-memory rate limiter (per IP)
+function trustedClientIp(req) {
+  if (
+    MAIL_API_PROXY_SECRET &&
+    req.get("x-mail-api-proxy-secret") === MAIL_API_PROXY_SECRET
+  ) {
+    const fromProxy = String(req.get("x-mail-api-client-ip") || "").trim();
+    if (fromProxy) return fromProxy;
+  }
+  return req.ip;
+}
+
+function logRejection(reason, req, extra = {}) {
+  const ip = trustedClientIp(req);
+  console.warn("subscribe rejected:", { reason, ip, ...extra });
+}
+
+/** In-memory sliding-window limiter; returns true if allowed. */
 const buckets = new Map();
-function rateLimit(max, windowMs) {
-  return (req, res, next) => {
-    const now = Date.now();
-    const key = req.ip;
-    let bucket = buckets.get(key);
-    if (!bucket || bucket.resetAt <= now) {
-      bucket = { count: 0, resetAt: now + windowMs };
-      buckets.set(key, bucket);
-    }
-    bucket.count += 1;
-    if (bucket.count > max) {
-      return res.status(429).json({ error: "Too many requests, try later" });
-    }
-    next();
-  };
+function rateLimitKey(key, max, windowMs) {
+  const now = Date.now();
+  let bucket = buckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + windowMs };
+    buckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return bucket.count <= max;
+}
+
+let globalConfirmHourStart = Date.now();
+let globalConfirmCount = 0;
+function canSendGlobalConfirmation() {
+  const now = Date.now();
+  if (now - globalConfirmHourStart >= 60 * 60 * 1000) {
+    globalConfirmHourStart = now;
+    globalConfirmCount = 0;
+  }
+  if (globalConfirmCount >= CONFIRM_GLOBAL_MAX_PER_HOUR) return false;
+  globalConfirmCount += 1;
+  return true;
+}
+
+const mxCache = new Map();
+async function domainHasMx(email) {
+  if (!MX_CHECK_ENABLED) return true;
+  const domain = email.split("@")[1];
+  if (!domain) return false;
+  const hit = mxCache.get(domain);
+  if (hit && hit.expires > Date.now()) return hit.ok;
+  try {
+    const records = await dns.resolveMx(domain);
+    const ok = Array.isArray(records) && records.length > 0;
+    mxCache.set(domain, { ok, expires: Date.now() + 6 * 60 * 60 * 1000 });
+    return ok;
+  } catch {
+    mxCache.set(domain, { ok: false, expires: Date.now() + 15 * 60 * 1000 });
+    return false;
+  }
+}
+
+async function verifyTurnstile(token, remoteip) {
+  if (!TURNSTILE_SECRET_KEY) return true;
+  if (!token) return false;
+  try {
+    const body = new URLSearchParams({
+      secret: TURNSTILE_SECRET_KEY,
+      response: token,
+    });
+    if (remoteip) body.set("remoteip", remoteip);
+    const res = await fetch(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      { method: "POST", body }
+    );
+    if (!res.ok) return false;
+    const data = await res.json();
+    return data.success === true;
+  } catch (err) {
+    console.error("Turnstile verification error:", err);
+    return false;
+  }
+}
+
+function emailConfirmCooldownOk(sub) {
+  if (!sub.last_confirm_sent_at) return true;
+  const sent = Date.parse(`${sub.last_confirm_sent_at}Z`);
+  if (Number.isNaN(sent)) return true;
+  return Date.now() - sent >= SUBSCRIBE_RATE_EMAIL_WINDOW_MS;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const newToken = () => crypto.randomBytes(32).toString("hex");
 
-app.post("/api/subscribe", rateLimit(5, 10 * 60 * 1000), async (req, res) => {
+const okResponse = () => ({ message: "ok" });
+
+app.post("/api/subscribe", async (req, res) => {
   try {
-    const { email: rawEmail, language: rawLang, website, source } = req.body ?? {};
+    const {
+      email: rawEmail,
+      language: rawLang,
+      website,
+      source,
+      turnstileToken,
+      formRenderedAt,
+    } = req.body ?? {};
+
+    const clientIp = trustedClientIp(req);
 
     // Honeypot: bots fill hidden fields; pretend success
     if (website) {
-      return res.json({ message: "ok" });
+      logRejection("honeypot", req);
+      return res.json(okResponse());
+    }
+
+    const renderedAt = Number(formRenderedAt);
+    if (
+      Number.isFinite(renderedAt) &&
+      Date.now() - renderedAt < SUBSCRIBE_MIN_FORM_SECONDS * 1000
+    ) {
+      logRejection("form_too_fast", req);
+      return res.json(okResponse());
+    }
+
+    if (!rateLimitKey(`ip:${clientIp}`, SUBSCRIBE_RATE_IP_MAX, SUBSCRIBE_RATE_IP_WINDOW_MS)) {
+      logRejection("rate_ip", req, { clientIp });
+      return res.status(429).json({ error: "Too many requests, try later" });
+    }
+
+    const turnstileOk = await verifyTurnstile(
+      typeof turnstileToken === "string" ? turnstileToken : "",
+      clientIp
+    );
+    if (!turnstileOk) {
+      logRejection("turnstile", req);
+      return res.status(403).json({
+        error: "Verification failed. Please reload the page and try again.",
+      });
     }
 
     const email = String(rawEmail || "").trim().toLowerCase();
     const language = rawLang === "fi" ? "fi" : "en";
     if (!EMAIL_RE.test(email)) {
+      logRejection("invalid_email", req);
       return res.status(400).json({ error: "Invalid email address" });
+    }
+
+    if (!rateLimitKey(`email:${email}`, SUBSCRIBE_RATE_EMAIL_MAX, SUBSCRIBE_RATE_EMAIL_WINDOW_MS)) {
+      logRejection("rate_email", req, { email });
+      return res.json(okResponse());
+    }
+
+    if (!(await domainHasMx(email))) {
+      logRejection("no_mx", req, { email });
+      return res.json(okResponse());
     }
 
     const existing = q.subscriberByEmail.get(email);
     let sub;
+    let sendConfirm = true;
     if (existing && existing.status === "confirmed") {
-      // Already subscribed — respond identically without revealing status
-      return res.json({ message: "ok" });
+      return res.json(okResponse());
     } else if (existing && existing.status === "pending") {
-      sub = existing; // resend confirmation with the existing token
+      sub = existing;
+      sendConfirm = emailConfirmCooldownOk(sub);
     } else if (existing) {
-      // previously unsubscribed -> back to pending with fresh tokens
       q.updatePending.run(language, newToken(), newToken(), source ?? null, existing.id);
       sub = q.subscriberByEmail.get(email);
     } else {
@@ -361,8 +506,19 @@ app.post("/api/subscribe", rateLimit(5, 10 * 60 * 1000), async (req, res) => {
       sub = q.subscriberByEmail.get(email);
     }
 
+    if (!sendConfirm) {
+      logRejection("confirm_cooldown", req, { email });
+      return res.json(okResponse());
+    }
+
+    if (!canSendGlobalConfirmation()) {
+      logRejection("global_confirm_cap", req);
+      return res.status(503).json({ error: "Subscription failed, try again later" });
+    }
+
     await sendEmail({ to: email, ...confirmationEmail(sub) });
-    return res.json({ message: "ok" });
+    q.markConfirmSent.run(sub.id);
+    return res.json(okResponse());
   } catch (err) {
     console.error("subscribe failed:", err);
     return res.status(500).json({ error: "Subscription failed, try again later" });
@@ -541,6 +697,18 @@ async function processQueue() {
 app.listen(PORT, () => {
   console.log(`mail-list listening on port ${PORT}`);
   console.log(`feed: ${FEED_URL}`);
+  if (!MAIL_API_PROXY_SECRET) {
+    console.warn(
+      "MAIL_API_PROXY_SECRET is unset — per-IP rate limits use the proxy/nginx IP only."
+    );
+  }
+  if (!TURNSTILE_SECRET_KEY) {
+    console.warn(
+      "TURNSTILE_SECRET_KEY is unset — Turnstile is not enforced (fail-open until configured)."
+    );
+  } else {
+    console.log("Turnstile: enforced on POST /api/subscribe");
+  }
   console.log(
     `send delay: ${SEND_DELAY_MINUTES} min, poll interval: ${POLL_INTERVAL_MINUTES} min${DRY_RUN ? ", DRY_RUN on" : ""}`
   );

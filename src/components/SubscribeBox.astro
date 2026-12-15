@@ -4,6 +4,8 @@ interface Props {
 }
 
 const { source = "unknown" } = Astro.props;
+const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY ?? "";
+const renderedAt = Date.now();
 ---
 
 <aside class="subscribe-box not-prose rounded-xl border-2 border-border bg-surface p-6 my-8">
@@ -13,40 +15,53 @@ const { source = "unknown" } = Astro.props;
   <p class="text-text-secondary mb-4">
     Occasional new posts, in English or Finnish. No spam, unsubscribe anytime.
   </p>
-  <form class="subscribe-form flex flex-col sm:flex-row gap-3" data-source={source}>
-    <input
-      type="email"
-      name="email"
-      required
-      placeholder="you@example.com"
-      aria-label="Email address"
-      class="flex-1 px-4 py-3 bg-background border-2 border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary text-text-primary placeholder-text-muted transition-all"
-    />
-    <select
-      name="language"
-      aria-label="Email language"
-      class="subscribe-language pl-4 pr-10 py-3 bg-background border-2 border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary text-text-primary transition-all appearance-none bg-no-repeat"
-    >
-      <option value="en">English</option>
-      <option value="fi">Suomi</option>
-    </select>
-    <!-- Honeypot: humans never see or fill this -->
+  <form
+    class="subscribe-form flex flex-col gap-3"
+    data-source={source}
+    data-rendered-at={String(renderedAt)}
+  >
+    <div class="flex flex-col sm:flex-row gap-3">
+      <input
+        type="email"
+        name="email"
+        required
+        placeholder="you@example.com"
+        aria-label="Email address"
+        class="flex-1 px-4 py-3 bg-background border-2 border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary text-text-primary placeholder-text-muted transition-all"
+      />
+      <select
+        name="language"
+        aria-label="Email language"
+        class="subscribe-language pl-4 pr-10 py-3 bg-background border-2 border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary text-text-primary transition-all appearance-none bg-no-repeat"
+      >
+        <option value="en">English</option>
+        <option value="fi">Suomi</option>
+      </select>
+    </div>
+    <!-- Honeypot: hidden from humans; bots often auto-fill every field -->
     <input
       type="text"
       name="website"
-      class="hidden"
+      class="absolute -left-[9999px] w-px h-px overflow-hidden"
       tabindex="-1"
       autocomplete="off"
       aria-hidden="true"
     />
+    {turnstileSiteKey && (
+      <div
+        class="cf-turnstile"
+        data-sitekey={turnstileSiteKey}
+        data-appearance="interaction-only"
+      ></div>
+    )}
     <button
       type="submit"
-      class="px-8 py-3 font-semibold text-text-primary bg-background border-2 border-primary rounded-xl hover:bg-primary hover:border-primary-hover transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 focus:ring-offset-background"
+      class="self-start px-8 py-3 font-semibold text-text-primary bg-background border-2 border-primary rounded-xl hover:bg-primary hover:border-primary-hover transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 focus:ring-offset-background"
     >
       Subscribe
     </button>
   </form>
-  <p class="subscribe-status mt-3 text-sm hidden"></p>
+  <p class="subscribe-status mt-3 text-sm hidden" role="status"></p>
 </aside>
 
 <style>
@@ -56,6 +71,15 @@ const { source = "unknown" } = Astro.props;
     background-size: 1.25rem 1.25rem;
   }
 </style>
+
+{turnstileSiteKey && (
+  <script
+    is:inline
+    src="https://challenges.cloudflare.com/turnstile/v0/api.js"
+    async
+    defer
+  ></script>
+)}
 
 <script>
   document
@@ -86,6 +110,8 @@ const { source = "unknown" } = Astro.props;
               language: formData.get("language"),
               website: formData.get("website"),
               source: form.dataset.source,
+              formRenderedAt: Number(form.dataset.renderedAt),
+              turnstileToken: formData.get("cf-turnstile-response"),
             }),
           });
           const result = await response.json().catch(() => ({}));
@@ -104,6 +130,7 @@ const { source = "unknown" } = Astro.props;
         } finally {
           button.disabled = false;
           button.textContent = "Subscribe";
+          (window as unknown as { turnstile?: { reset?: () => void } }).turnstile?.reset?.();
         }
       });
     });

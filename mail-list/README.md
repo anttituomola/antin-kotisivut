@@ -8,7 +8,8 @@ Mailing-list service for anttituomola.fi. Runs on the UpCloud server
 1. Visitors subscribe via the `SubscribeBox` component on the site. The form
    POSTs to `/mail-api/subscribe`, an Astro proxy route
    (`src/pages/mail-api/[...path].ts`) that forwards to this service — so the
-   browser never talks to the backend directly.
+   browser never talks to the backend directly. The proxy only allows
+   `subscribe`, `confirm`, `unsubscribe`, and `health`.
 2. Subscribers are stored as `pending` and get a confirmation email
    (double opt-in). `GET /api/confirm?token=...` activates them.
 3. The service polls the site's blog feed (`FEED_URL`,
@@ -21,9 +22,32 @@ Mailing-list service for anttituomola.fi. Runs on the UpCloud server
 4. Every email has a one-click unsubscribe link
    (`/api/unsubscribe?token=...`, RFC 8058).
 
+## Bot protection (subscribe)
+
+Layers on `POST /api/subscribe`:
+
+| Layer | Behaviour if triggered |
+| --- | --- |
+| Honeypot `website` / form submitted too fast | `{ message: "ok" }` (no email) |
+| Turnstile (when `TURNSTILE_SECRET_KEY` set) | `403` with verification error |
+| Per client IP (trusted via proxy secret) | `429` |
+| Per email address (in-memory, 2/h by default) | `{ message: "ok" }` |
+| Pending address confirm cooldown (`last_confirm_sent_at`) | `{ message: "ok" }` |
+| Global confirmation emails per hour | `503` |
+| Optional MX lookup (`MX_CHECK_ENABLED`, default on) | `{ message: "ok" }` |
+
+Rejected attempts are logged as `subscribe rejected:` with a `reason` field.
+
+**Fail-open vs fail-closed:** If `TURNSTILE_SECRET_KEY` is not set, Turnstile is
+skipped and a warning is logged at startup — the site can deploy safely before
+keys exist. Once the secret is set on this server, a valid Turnstile token is
+required for every subscribe request (fail-closed). The public site key
+(`PUBLIC_TURNSTILE_SITE_KEY` on Vercel) should be set at the same time so the
+widget appears.
+
 ## Endpoints
 
-- `POST /api/subscribe` — `{ email, language: "en"|"fi", website (honeypot), source }`
+- `POST /api/subscribe` — `{ email, language: "en"|"fi", website (honeypot), source, turnstileToken, formRenderedAt }`
 - `GET /api/confirm?token=...`
 - `GET|POST /api/unsubscribe?token=...` (GET shows a button so mail scanners
   don't unsubscribe people by prefetching)
@@ -43,6 +67,39 @@ Mailing-list service for anttituomola.fi. Runs on the UpCloud server
 | `POLL_INTERVAL_MINUTES` | `5` | |
 | `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | — | Without these, emails are only logged |
 | `DRY_RUN` | `false` | `true` = log emails instead of sending |
+| `MAIL_API_PROXY_SECRET` | — | Must match Vercel; enables trusted `X-Mail-Api-Client-Ip` |
+| `TURNSTILE_SECRET_KEY` | — | Cloudflare Turnstile secret for subscribe |
+| `SUBSCRIBE_MIN_FORM_SECONDS` | `3` | Minimum time since `formRenderedAt` |
+| `SUBSCRIBE_RATE_IP_MAX` | `5` | Per IP per window |
+| `SUBSCRIBE_RATE_IP_WINDOW_MS` | `600000` | 10 minutes |
+| `SUBSCRIBE_RATE_EMAIL_MAX` | `2` | Per email per window |
+| `SUBSCRIBE_RATE_EMAIL_WINDOW_MS` | `3600000` | 1 hour |
+| `CONFIRM_GLOBAL_MAX_PER_HOUR` | `40` | Circuit breaker on confirmation sends |
+| `MX_CHECK_ENABLED` | `true` | Set `false` to skip MX DNS checks |
+
+### Vercel (site) environment
+
+| Variable | Where |
+| --- | --- |
+| `PUBLIC_TURNSTILE_SITE_KEY` | Vercel — newsletter + contact widgets |
+| `MAIL_API_URL` | Vercel — backend origin for `/mail-api` proxy |
+| `MAIL_API_PROXY_SECRET` | Vercel — same random string as server |
+| `TURNSTILE_SECRET_KEY` | Vercel only — contact form (`src/pages/forms/contact.ts`) |
+
+Newsletter Turnstile **secret** lives on the mail-list server, not Vercel.
+
+### Cloudflare Turnstile setup
+
+1. [Cloudflare dashboard](https://dash.cloudflare.com/) → Turnstile → Add widget.
+2. Hostnames: `www.anttituomola.fi`, `anttituomola.fi`, and your Vercel preview
+   domain if you test there.
+3. Copy **Site key** → `PUBLIC_TURNSTILE_SITE_KEY` on Vercel.
+4. Copy **Secret key** → `TURNSTILE_SECRET_KEY` in `/var/www/mail-list/.env`
+   (and optionally Vercel for the contact form).
+
+**Test keys** (local / staging): site key `1x00000000000000000000AA`, secret
+`1x0000000000000000000000000000000AA` (always passes). Fail secret:
+`2x0000000000000000000000000000000AA`.
 
 ## Operations on the server
 
@@ -53,7 +110,47 @@ pm2 logs mail-list
 sqlite3 /var/www/mail-list/data/mail.db "SELECT email, language, status FROM subscribers;"
 ```
 
-Deploying changes: copy `server.js` to `/var/www/mail-list/` and
-`pm2 restart mail-list`. nginx vhost: `/etc/nginx/sites-available/mail-list`
-(certbot-managed TLS). SES must be out of sandbox to email arbitrary
-subscribers.
+Deploying changes: copy `server.js` to `/var/www/mail-list/`, update `.env`
+as needed, then `pm2 restart mail-list`. nginx vhost:
+`/etc/nginx/sites-available/mail-list` (certbot-managed TLS). SES must be out
+of sandbox to email arbitrary subscribers.
+
+### After deploy — watch SES reputation
+
+In AWS Console → Amazon SES → **Account dashboard** → **Reputation metrics**
+(bounce rate, complaint rate). Keep bounce rate under SES thresholds (typically
+5%; aim far lower). Consider SNS notifications for bounces/complaints and a
+CloudWatch alarm on `Reputation.BounceRate` if not already configured.
+
+## Local testing (subscribe + DRY_RUN)
+
+```bash
+cd mail-list
+cp ../.env.example .env   # optional
+export DRY_RUN=true
+export TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+export MAIL_API_PROXY_SECRET=local-dev-secret
+node server.js
+```
+
+In another terminal (simulating the proxy headers):
+
+```bash
+BASE=http://localhost:3004/api
+SECRET=local-dev-secret
+IP=203.0.113.50
+NOW=$(date +%s)000
+# subtract 5s so the time-trap passes
+RENDERED=$((NOW - 5000))
+
+curl -sS -X POST "$BASE/subscribe" \
+  -H "Content-Type: application/json" \
+  -H "X-Mail-Api-Proxy-Secret: $SECRET" \
+  -H "X-Mail-Api-Client-Ip: $IP" \
+  -d "{\"email\":\"you@example.com\",\"language\":\"en\",\"source\":\"test\",\"formRenderedAt\":$RENDERED,\"turnstileToken\":\"dummy\"}"
+
+# Rate limit: repeat the curl 6 times quickly — expect 429 on the 6th.
+```
+
+Without `TURNSTILE_SECRET_KEY`, omit `turnstileToken`. With secret set, use a
+real token from the page widget or the always-pass test keys in the browser.

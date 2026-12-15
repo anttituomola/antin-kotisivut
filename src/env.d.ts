@@ -7,6 +7,8 @@ interface ImportMetaEnv {
   readonly ADMIN_EMAIL: string;
   readonly TURNSTILE_SECRET_KEY?: string;
   readonly PUBLIC_TURNSTILE_SITE_KEY?: string;
+  readonly MAIL_API_URL?: string;
+  readonly MAIL_API_PROXY_SECRET?: string;
 }
 
 interface ImportMeta {
